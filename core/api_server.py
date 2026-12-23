@@ -28,6 +28,7 @@ DENIED_ACTIONS = {"bookkeeping_clear_all", "bookkeeping_parse_all",
                   "bookkeeping_export_html",
                   "bookkeeping_save_settings",
                   "bookkeeping_progress",
+                  "bookkeeping_server_auto_run",
                   "bookkeeping_api_history"}
 
 

@@ -242,6 +242,17 @@ DEFAULT_SETTINGS = {
     # SHA-256 of the user-set 6-digit mobile report PIN; never a
     # built-in default -- unset means no lock until set in 设置.
     "mobile_pin_hash": "",
+    # Server auto-run (core/server_auto.py): scheduled WeChat login
+    # click + phone-confirm wait + sync/parse/report + close WeChat.
+    # Off by default; no account password is ever stored here.
+    "server_auto_enabled": False,
+    "server_auto_times": ["21:30"],
+    "server_auto_wechat_path": "",
+    "server_auto_confirm_timeout_minutes": 10,
+    "server_auto_close_wechat": True,
+    "server_auto_export_html": False,
+    "server_auto_export_dir": "",
+    "server_auto_start_on_boot": False,
 }
 
 
@@ -396,6 +407,19 @@ def normalize_settings(raw, existing=None):
         existing_hash = str(existing.get("mobile_pin_hash") or "")
         out["mobile_pin_hash"] = existing_hash \
             if re.fullmatch(r"[0-9a-f]{64}", existing_hash) else ""
+    from .server_auto import parse_times as _parse_server_times
+    for key in ("server_auto_enabled", "server_auto_close_wechat",
+                "server_auto_export_html", "server_auto_start_on_boot"):
+        out[key] = bool(raw.get(
+            key, existing.get(key, DEFAULT_SETTINGS[key])))
+    out["server_auto_times"] = _parse_server_times(raw.get(
+        "server_auto_times", existing.get("server_auto_times")))
+    for key in ("server_auto_wechat_path", "server_auto_export_dir"):
+        out[key] = str(raw.get(key, existing.get(key, "")) or "")[:500].strip()
+    out["server_auto_confirm_timeout_minutes"] = _num(
+        raw.get("server_auto_confirm_timeout_minutes",
+                existing.get("server_auto_confirm_timeout_minutes")),
+        10, 1, 120, integer=True)
     if out["api_server_enabled"] and not out["api_server_token"]:
         import secrets
         import string
@@ -825,9 +849,23 @@ def normalize_state(raw):
              "api_history": [e for e in raw.get("api_history", [])
                              if isinstance(e, dict)][-500:],
              "learning_examples": _normalize_learning_examples(
-                 raw.get("learning_examples"))}
+                 raw.get("learning_examples")),
+             "server_auto": _normalize_server_auto_status(
+                 raw.get("server_auto"))}
     seed_products(state)
     return state
+
+
+def _normalize_server_auto_status(raw):
+    from .server_auto import normalize_status
+    status = normalize_status(raw)
+    if status["running"]:
+        # A persisted running flag means Moect closed mid-run; the
+        # background thread did not survive, so say so honestly.
+        status["running"] = False
+        status["step"] = ""
+        status["last_error"] = "上次服务器自动运行被中断（程序关闭）"
+    return status
 
 
 def _normalize_learning_examples(raw):

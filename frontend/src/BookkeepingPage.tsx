@@ -131,12 +131,39 @@ function toastJobDone(job: any) {
   }
 }
 
+let serverAutoWasRunning = false
+let serverAutoPrimed = false
+
 async function pollJobsOnce() {
   let progress: any = null
   try {
     progress = await call('bookkeeping_progress')
   } catch { return true }  // transient failure: keep watching, not stop
   const jobs: any[] = progress.analyze_jobs || []
+  // Server auto-run （开微信→点登录→等手机确认→识别→关微信） also
+  // runs in the background; toast its outcome wherever the user is.
+  const auto = progress.server_auto
+  if (auto) {
+    if (auto.running) {
+      if (!serverAutoWasRunning && serverAutoPrimed
+          && auto.step === 'wait_confirm') {
+        toast.info('服务器自动运行：请在手机上确认微信登录')
+      }
+      serverAutoWasRunning = true
+    } else if (serverAutoWasRunning) {
+      serverAutoWasRunning = false
+      if (auto.last_error) {
+        toast.error('服务器自动运行失败',
+          {description: auto.last_error, duration: Infinity})
+      } else {
+        toast.success('服务器自动运行完成',
+          {description: auto.last_result || undefined})
+      }
+      stateCache = null
+      window.dispatchEvent(new Event('bk-jobs-done'))
+    }
+    serverAutoPrimed = true
+  }
   // Push live progress to any mounted bookkeeping page so 识别中 x/y批
   // and running buttons update instead of freezing at mount time.
   window.dispatchEvent(new CustomEvent('bk-jobs-progress', {detail: progress}))
@@ -164,7 +191,7 @@ async function pollJobsOnce() {
     stateCache = null
     window.dispatchEvent(new Event('bk-jobs-done'))
   }
-  return anyRunning
+  return anyRunning || !!progress.server_auto?.running
 }
 
 function ensureJobWatcher() {
@@ -203,7 +230,8 @@ function useBookkeeping() {
       const result = await call('bookkeeping_progress')
       setData((prev: any) => prev
         ? {...prev, analyze_progress: result.analyze_progress,
-           analyze_jobs: result.analyze_jobs} : prev)
+           analyze_jobs: result.analyze_jobs,
+           server_auto: result.server_auto} : prev)
     } catch { /* progress is best-effort */ }
   }, [])
   useEffect(() => {
@@ -215,7 +243,8 @@ function useBookkeeping() {
     const onDone = () => void reload()
     const onProgress = (event: any) => setData((prev: any) => prev
       ? {...prev, analyze_progress: event.detail?.analyze_progress,
-         analyze_jobs: event.detail?.analyze_jobs} : prev)
+         analyze_jobs: event.detail?.analyze_jobs,
+         server_auto: event.detail?.server_auto} : prev)
     window.addEventListener('bk-jobs-done', onDone)
     window.addEventListener('bk-jobs-progress', onProgress)
     return () => {
@@ -2117,6 +2146,130 @@ export function BookkeepingSettings() {
           <span className="text-xs text-[#c62828]">
             上次AI配对失败：{data.pairing.error}（账已保留，可重试）</span>}
       </div>
+    </section>
+
+    <section className="settings-card space-y-3">
+      <h3 className="font-semibold">服务器自动运行</h3>
+      <p className="text-xs text-muted-foreground">
+        部署在 Windows 服务器上用：到设定时间自动打开桌面微信、点击「登录」，
+        你在手机上确认登录后，自动同步聊天记录、识别出账、生成报告，
+        最后关闭微信。手机确认必须你本人点，Moect 只等待，
+        不保存任何账号密码。开启后上面的 21:30 定时解析自动停用
+        （本流程已包含同步识别，避免重复识别）。
+        服务器必须保持桌面登录且不锁屏（远程桌面断开时不要锁屏），
+        否则点不了微信的登录按钮。首次使用请先在服务器上手动登录一次微信、
+        在 Moect 里连接好账号。</p>
+      {data?.server_auto && !data.server_auto.platform_supported &&
+        <p className="text-xs text-[#c62828]">
+          当前系统不是 Windows，自动打开微信/点击登录不可用，
+          本区块只能在 Windows 服务器上生效。</p>}
+      <label className="flex items-center gap-2 text-sm cursor-pointer">
+        <input type="checkbox" checked={!!form.server_auto_enabled}
+          onChange={e => { set('server_auto_enabled', e.target.checked)
+            void save({server_auto_enabled: e.target.checked}) }}/>
+        开启服务器自动运行
+        <span className="text-xs text-muted-foreground">
+          {data?.server_auto?.next_run_at
+            ? `下次 ${data.server_auto.next_run_at}` : '已关闭'}
+        </span>
+      </label>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <label className="block text-sm">
+          <span className="text-muted-foreground">每天运行时间（可多个，逗号分隔）</span>
+          <Input className="mt-1" placeholder="21:30"
+            value={Array.isArray(form.server_auto_times)
+              ? form.server_auto_times.join(', ')
+              : (form.server_auto_times || '')}
+            onChange={e => set('server_auto_times', e.target.value)}
+            onBlur={() => void save({
+              server_auto_times: form.server_auto_times})}/></label>
+        <label className="block text-sm">
+          <span className="text-muted-foreground">等待手机确认超时（分钟）</span>
+          <Input className="mt-1" type="number" min={1} max={120}
+            value={form.server_auto_confirm_timeout_minutes ?? 10}
+            onChange={e => set('server_auto_confirm_timeout_minutes',
+              e.target.value)}
+            onBlur={() => void save({
+              server_auto_confirm_timeout_minutes:
+                Number(form.server_auto_confirm_timeout_minutes) || 10})}/></label>
+        <label className="block text-sm sm:col-span-2">
+          <span className="text-muted-foreground">
+            微信程序路径（留空自动检测
+            {data?.server_auto?.detected_wechat_path
+              ? `，已检测到 ${data.server_auto.detected_wechat_path}`
+              : '，尚未检测到'}）</span>
+          <Input className="mt-1"
+            placeholder="如 C:\Program Files\Tencent\Weixin\Weixin.exe"
+            value={form.server_auto_wechat_path || ''}
+            onChange={e => set('server_auto_wechat_path', e.target.value)}
+            onBlur={() => void save({
+              server_auto_wechat_path: form.server_auto_wechat_path || ''})}/></label>
+        <label className="block text-sm sm:col-span-2">
+          <span className="text-muted-foreground">
+            报告 HTML 导出目录（勾选下面导出时用，留空用导出位置的账单文件夹）</span>
+          <Input className="mt-1" placeholder="如 D:\Moect报告"
+            value={form.server_auto_export_dir || ''}
+            onChange={e => set('server_auto_export_dir', e.target.value)}
+            onBlur={() => void save({
+              server_auto_export_dir: form.server_auto_export_dir || ''})}/></label>
+      </div>
+      <div className="flex flex-wrap gap-x-5 gap-y-2 text-sm">
+        <label className="flex items-center gap-1.5 cursor-pointer">
+          <input type="checkbox"
+            checked={form.server_auto_close_wechat !== false}
+            onChange={e => { set('server_auto_close_wechat', e.target.checked)
+              void save({server_auto_close_wechat: e.target.checked}) }}/>
+          完成后关闭微信</label>
+        <label className="flex items-center gap-1.5 cursor-pointer">
+          <input type="checkbox" checked={!!form.server_auto_export_html}
+            onChange={e => { set('server_auto_export_html', e.target.checked)
+              void save({server_auto_export_html: e.target.checked}) }}/>
+          导出报告 HTML 到指定目录</label>
+        <label className="flex items-center gap-1.5 cursor-pointer">
+          <input type="checkbox" checked={!!form.server_auto_start_on_boot}
+            onChange={e => { set('server_auto_start_on_boot', e.target.checked)
+              void save({server_auto_start_on_boot: e.target.checked}) }}/>
+          开机自启 Moect（当前用户登录时）</label>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 pt-1">
+        <Button size="sm" disabled={busy === 'server-auto'
+            || data?.server_auto?.running}
+          onClick={async () => {
+            const result = await run('server-auto',
+              'bookkeeping_server_auto_run', {})
+            if (result) toast.info(result.already_running
+              ? '服务器自动运行正在进行中…'
+              : '已在后台运行：打开微信→点击登录→等手机确认→同步识别→报告→关闭微信，可切换菜单')
+          }}>
+          {data?.server_auto?.running ? '自动运行中…' : '立即运行一次'}</Button>
+        <span className="text-xs text-muted-foreground">
+          手动跑一遍全流程，手机上记得确认登录。</span>
+      </div>
+      {data?.server_auto?.steps?.length > 0 &&
+        <div className="text-sm space-y-1 pt-1">
+          <p className="text-xs text-muted-foreground">
+            {data.server_auto.running
+              ? `运行中（${data.server_auto.started_at} 开始）`
+              : `上次运行 ${data.server_auto.finished_at || data.server_auto.started_at || ''}`}
+            {data.server_auto.last_result
+              ? ` · ${data.server_auto.last_result}` : ''}
+            {data.server_auto.report_path
+              ? ` · 报告 ${data.server_auto.report_path}` : ''}</p>
+          {data.server_auto.steps.map((step: any) =>
+            <p key={step.step} className="flex flex-wrap gap-x-2">
+              <span>{step.status === 'done' ? '✅'
+                : step.status === 'failed' ? '❌'
+                : step.status === 'running' ? '⏳'
+                : step.status === 'skipped' ? '➖' : '·'}</span>
+              <span className="font-medium">{step.label}</span>
+              {step.at && <span className="text-xs text-muted-foreground self-center">{step.at}</span>}
+              {step.detail &&
+                <span className="text-xs text-muted-foreground self-center">{step.detail}</span>}
+            </p>)}
+          {data.server_auto.last_error &&
+            <p className="text-xs text-[#c62828]">
+              {data.server_auto.last_error}</p>}
+        </div>}
     </section>
 
     <section className="settings-card space-y-3">

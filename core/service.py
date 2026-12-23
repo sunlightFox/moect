@@ -38,6 +38,7 @@ from .streaming import run_export_workers
 from . import incremental, storage
 from . import bookkeeping as bk
 from . import scheduler as bk_scheduler
+from . import server_auto
 from .api_server import ApiServer, lan_ip
 from wx4 import WECHAT_TIME_ZONE
 from wx4.forward import build_forward
@@ -334,6 +335,8 @@ class Service:
         self._api_server_error=''
         self._sync_api_server()
         self._bk_parse_lock = threading.Lock()
+        self._server_auto_lock = threading.Lock()
+        self._server_auto_thread = None
         self._bk_progress = {}
         self._bk_jobs = {}
         self._bk_jobs_lock = threading.Lock()
@@ -2098,6 +2101,7 @@ class Service:
                         datetime.now(), state.get('schedule'),
                         settings.get('auto_parse_enabled', True),
                         settings.get('auto_clear_enabled', True)),
+                    'server_auto': self._server_auto_status(),
                     'default_prompts': {
                         'recognition': bk.DEFAULT_RECOGNITION_PROMPT,
                         'ai_chat': bk.DEFAULT_AI_CHAT_PROMPT},
@@ -2113,13 +2117,185 @@ class Service:
     def bookkeeping_save_settings(self, payload):
         with self.lock:
             state = self.config['bookkeeping']
+            before_boot = bool(state['settings'].get(
+                'server_auto_start_on_boot'))
             state['settings'] = bk.normalize_settings(payload.get('settings'),
                                                       state['settings'])
+            after_boot = bool(state['settings'].get(
+                'server_auto_start_on_boot'))
             self.save()
+        if before_boot != after_boot:
+            # Registry write outside the lock; failure (non-Windows)
+            # is reported, and the setting is rolled back so the UI
+            # never claims autostart that was not actually written.
+            try:
+                server_auto.set_autostart(after_boot)
+            except Exception as error:
+                with self.lock:
+                    state['settings']['server_auto_start_on_boot'] = \
+                        before_boot
+                    self.save()
+                raise ValueError(str(error)) from error
         # Hot start/stop/restart; delayed so a save arriving through the
         # API itself can finish its response before the socket closes.
         threading.Timer(0.5, self._sync_api_server).start()
         return self.bookkeeping_state()
+
+    # ------------------------------------------ server auto-run
+    # Scheduled: open desktop WeChat -> click 登录 -> wait for the
+    # user's phone confirmation -> sync + recognise -> report ->
+    # close WeChat.  Runs on a backend thread; status is persisted
+    # in state['server_auto'] and polled via bookkeeping_progress,
+    # so switching menus never interrupts it.  No password is ever
+    # stored or typed; the phone tap is always the user's own.
+
+    def _server_auto_status(self):
+        with self.lock:
+            state = self.config['bookkeeping']
+            status = server_auto.normalize_status(
+                state.get('server_auto'))
+            config = server_auto.normalize_config(state['settings'])
+        status['enabled'] = config['enabled']
+        status['times'] = config['times']
+        status['next_run_at'] = (
+            server_auto.next_run(datetime.now(), config['times'])
+            .strftime('%Y-%m-%d %H:%M') if config['enabled'] else '')
+        status['detected_wechat_path'] = server_auto.detect_wechat_path(
+            config['wechat_path'])
+        status['platform_supported'] = os.name == 'nt'
+        return status
+
+    def _server_auto_save_status(self, status):
+        with self.lock:
+            state = self.config['bookkeeping']
+            previous = server_auto.normalize_status(
+                state.get('server_auto'))
+            merged = server_auto.normalize_status(status)
+            # The claimed schedule slot survives status updates.
+            merged['last_slot'] = previous['last_slot']
+            state['server_auto'] = merged
+            self.save(reconcile=False)
+
+    def _server_auto_ensure_connected(self):
+        """First run on a fresh server: no account connected yet.
+        Connect the single detected account; with several, the user
+        picks once in the UI (never guess whose bills these are)."""
+        with self.lock:
+            lib = self.library
+        if lib and not lib.get('demo') and lib.get('account_dir'):
+            return
+        detected = self.detect()
+        accounts = detected.get('accounts') or []
+        if not accounts:
+            raise ValueError(
+                '没检测到微信账号数据：请先在服务器上登录一次微信，'
+                '并在 Moect 里连接微信后再运行。')
+        if len(accounts) > 1:
+            raise ValueError(
+                '检测到多个微信账号，请先在 Moect 里手动连接要记账'
+                '的账号，之后自动运行会一直用这个账号。')
+        result = self.connect(accounts[0]['id'])
+        job_id = result.get('job') if isinstance(result, dict) else None
+        if not job_id:
+            return
+        deadline = time.time() + 900
+        while time.time() < deadline:
+            with self.lock:
+                task = next((t for t in self.config['tasks']
+                             if t['id'] == job_id), None)
+            if task is None or task['status'] == 'completed':
+                return
+            if task['status'] in ('failed', 'cancelled', 'interrupted'):
+                raise ValueError(task.get('detail') or '连接微信失败。')
+            if self._scheduler_stop.wait(2):
+                raise ValueError('软件正在退出，连接中断。')
+        raise ValueError('连接微信超时，请检查微信是否已登录。')
+
+    def _server_auto_run_sync(self, trigger):
+        with self.lock:
+            config = server_auto.normalize_config(
+                self.config['bookkeeping']['settings'])
+
+        def sync_parse():
+            self._server_auto_ensure_connected()
+            # scheduled=True: waits for the background parse job and
+            # returns its summary; also keeps the 03:00 clear
+            # watermark semantics of the nightly parse.
+            return self.bookkeeping_parse_all({'scheduled': True})
+
+        def export_report():
+            folder = Path(config['export_dir']) if config['export_dir'] \
+                else Path(self.config['export_dir']) / '账单'
+            folder.mkdir(parents=True, exist_ok=True)
+            snapshot = self._bk_snapshot()
+            day = snapshot['settings'].get('bookkeeping_date') \
+                or bk.today()
+            target = folder / f'Moect账单-{day}.html'
+            target.write_text(bk.render_report_html(snapshot, day),
+                              encoding='utf-8')
+            return str(target)
+
+        runner = server_auto.ServerAutoRunner(
+            config, server_auto.WindowsWeChatDriver(),
+            sync_parse, export_report=export_report,
+            on_status=self._server_auto_save_status)
+        return runner.run(trigger=trigger)
+
+    def bookkeeping_server_auto_run(self, payload):
+        """手动「立即运行一次」: start in background, return at once.
+        A second click while running returns already_running."""
+        trigger = str((payload or {}).get('trigger') or 'manual')[:50]
+        if not self._server_auto_lock.acquire(blocking=False):
+            return {'already_running': True,
+                    'server_auto': self._server_auto_status(),
+                    **self.bookkeeping_state()}
+
+        def work():
+            try:
+                self._server_auto_run_sync(trigger)
+            except Exception:
+                pass  # status already persisted with the failure
+            finally:
+                self._server_auto_lock.release()
+
+        thread = threading.Thread(target=work, daemon=True,
+                                  name='server-auto-run')
+        self._server_auto_thread = thread
+        thread.start()
+        return {'already_running': False,
+                'server_auto': self._server_auto_status(),
+                **self.bookkeeping_state()}
+
+    def _server_auto_tick(self, now):
+        """Scheduler hook: start a due slot once, claim it first so
+        a restart never re-runs (and re-clicks login) the same slot."""
+        with self.lock:
+            state = self.config['bookkeeping']
+            config = server_auto.normalize_config(state['settings'])
+            if not config['enabled']:
+                return
+            status = server_auto.normalize_status(
+                state.get('server_auto'))
+            slot = server_auto.due_slot(now, config['times'],
+                                        status['last_slot'])
+            if not slot:
+                return
+            status['last_slot'] = slot
+            state['server_auto'] = status
+            self.save(reconcile=False)
+        result = self.bookkeeping_server_auto_run(
+            {'trigger': f'schedule {slot}'})
+        if result.get('already_running'):
+            # Claimed but never started (a manual run was going):
+            # release the claim so the slot can still fire after.
+            with self.lock:
+                state = self.config['bookkeeping']
+                status = server_auto.normalize_status(
+                    state.get('server_auto'))
+                if status['last_slot'] == slot:
+                    status['last_slot'] = ''
+                    state['server_auto'] = status
+                    self.save(reconcile=False)
 
     def _record_api_history(self, entry):
         """Persist one model call for the API历史 menu (cap 500,
@@ -2153,7 +2329,8 @@ class Service:
         (after switching menus) can restore the running state and
         learn about completions."""
         return {'analyze_progress': dict(self._bk_progress),
-                'analyze_jobs': self._bk_jobs_list()}
+                'analyze_jobs': self._bk_jobs_list(),
+                'server_auto': self._server_auto_status()}
 
     # ------------------------------------------ background recognition
     # Recognition runs on backend threads, never on the request that
@@ -2418,12 +2595,17 @@ class Service:
 
     def _scheduler_tick(self, now=None):
         now = now or datetime.now()
+        # Server auto-run includes sync+parse, so while it is enabled
+        # the plain 21:30 parse stands down (no double recognition);
+        # the 03:00 clear still runs.
+        self._server_auto_tick(now)
         with self.lock:
             state = self.config['bookkeeping']
             settings = state['settings']
             jobs = bk_scheduler.due_jobs(
                 now, state.get('schedule'),
-                settings.get('auto_parse_enabled', True),
+                settings.get('auto_parse_enabled', True)
+                and not settings.get('server_auto_enabled'),
                 settings.get('auto_clear_enabled', True))
         for job in jobs:
             if job == 'parse':
@@ -4017,6 +4199,7 @@ class Service:
                   'bookkeeping_analyze_message':lambda:self.bookkeeping_analyze_message(payload),
                   'bookkeeping_analyze_all':lambda:self.bookkeeping_analyze_all(payload),
                   'bookkeeping_parse_all':lambda:self.bookkeeping_parse_all(payload),
+                  'bookkeeping_server_auto_run':lambda:self.bookkeeping_server_auto_run(payload),
                   'bookkeeping_ai_match_forwards':lambda:self.bookkeeping_ai_match_forwards(payload),
                   'bookkeeping_match_forward':lambda:self.bookkeeping_match_forward(payload),
                   'bookkeeping_ai_pair':lambda:self.bookkeeping_ai_pair(payload),
