@@ -1,0 +1,419 @@
+import {SettingsPage} from './SettingsPage'
+import {AiChatPage,ApiHistoryPage,ContactsPage,CorrectionPage,DetailPage,LedgerPage,MismatchPage,ProductsPage,ReconcilePage} from './BookkeepingPage'
+import {AboutPage} from './AboutPage'
+// Adapted from shuakami/qq-chat-exporter qce-v4-tool/app/page.tsx (GPL-3.0).
+// Layout/class names are preserved; only local backend bindings and supported
+// WeChat feature entries replace the QQ/NapCat-specific ones.
+import {useState,useEffect,useCallback,useRef,useMemo} from 'react'
+import type {MouseEvent,SyntheticEvent} from 'react'
+import {revealTheme} from './themeReveal'
+import {ThemeToggleIcon} from './ThemeToggleIcon'
+import './theme-toggle.css'
+import {motion,AnimatePresence} from 'framer-motion'
+import {Activity,Check,MessageCircle,Zap,Settings,HelpCircle,PanelLeftClose,PanelLeftOpen,RefreshCw,LogOut,Users,Truck,ReceiptText,Package,Calculator,Scale,Bot,Wrench,GitCompareArrows,ListOrdered,ClipboardCheck,History} from 'lucide-react'
+import {Button} from '@/components/ui/button'
+import {WindowDragRegion,WindowControls} from '@/components/ui/window-controls'
+import {Avatar,AvatarFallback,AvatarImage} from '@/components/ui/avatar'
+import {Badge} from '@/components/ui/badge'
+import {Loader} from '@/components/ui/loader'
+import {SessionList} from '@/components/ui/session-list'
+import {BatchExportDialog,type BatchExportItem,type BatchExportConfig} from '@/components/ui/batch-export-dialog'
+import {MessagePreviewModal,type PreviewChat,type PreviewFilter} from '@/components/ui/message-preview-modal'
+import {Dialog,DialogContent,DialogDescription,DialogTitle,useDialogTriggerShape} from '@/components/ui/dialog'
+import {TooltipProvider} from '@/components/ui/tooltip'
+import {toast,Toaster} from '@/components/ui/toast'
+import type {Group,Friend} from '@/types/api'
+import type {SessionTaskStats} from '@/lib/session-sort'
+import {call,ready} from './native'
+import {TaskRow,TASK_PROGRESS_MS} from './TaskRow'
+import {TasksPage} from './TasksPage'
+import {useHiddenSessions} from './HiddenSessions'
+import {useIncrementalExport} from './IncrementalExportDialog'
+import {useWindowEdges} from './useWindowEdges'
+import {AppTutorial} from './AppTutorial'
+import {OnlineCenter} from './OnlineCenter'
+import {useAssetTutorial} from './AssetTutorial'
+import {ImageRecoveryHelp} from './ImageRecoveryHelp'
+
+const titles:Record<string,string>={overview:'概览',sessions:'会话',customers:'客户',suppliers:'供应商',ledger:'总账单',final_ledger:'最终结算账单',detail:'账明细',final_detail:'结算明细',reconcile_ledger:'转发核对',mismatch:'对不上的账',correction:'纠正',products:'产品设置',tasks:'任务',ai_chat:'AI 聊天',api_history:'API历史',settings:'设置',about:'关于'}
+const active=(status:string)=>status==='queued'||status==='running'
+const report=(error:any)=>toast.error('操作未完成',{description:error.message,duration:Infinity})
+
+const exportToastId=(taskId:string)=>'export-complete-'+taskId
+
+function notifyExportComplete(task:{id:string;session_failed?:number}){
+  const options={
+    id:exportToastId(task.id),
+    duration:8000,
+    action:{label:'打开文件位置',onClick:()=>void call('open_task_folder',{id:task.id}).catch(report)},
+  }
+  if(task.session_failed){
+    toast.warning('部分会话未导出',{
+      ...options,
+      description:`${task.session_failed.toLocaleString()} 个会话导出失败，详情见任务记录。`,
+    })
+    return
+  }
+  toast.success(<span className="inline-flex items-center gap-1.5"><Check className="size-3.5 text-primary" aria-hidden="true"/>导出完成</span>,{
+    ...options,
+    description:<p>如果 Moect 帮你省了点时间，欢迎点个 <button type="button" role="link"
+        aria-label="去 GitHub 给 Moect 点 Star"
+        className="cursor-pointer rounded-sm text-primary underline underline-offset-3 hover:no-underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+        onClick={()=>void call('source',{name:'project'}).catch(report)}>Star</button>。</p>,
+  })
+}
+
+export function App(){
+  useWindowEdges()
+  const [state,setState]=useState<any>(null),[tab,setTab]=useState('overview'),[sidebar,setSidebar]=useState(true)
+  const onboarding=useAssetTutorial('app',!!state),demoReturnTab=useRef('overview')
+  const [assetOverlayOpen]=useState(false)
+  const [mcpTutorialOpen,setMcpTutorialOpen]=useState(false)
+  const [imageRecoveryHelpOpen,setImageRecoveryHelpOpen]=useState(false),[startingImageRecovery,setStartingImageRecovery]=useState(false)
+  const [taskStats,setTaskStats]=useState<Record<string,SessionTaskStats>>()
+  const [sessions,setSessions]=useState<any[]>([]),[loading,setLoading]=useState(false)
+  const [batch,setBatch]=useState(false),[selected,setSelected]=useState(new Set<string>())
+  const [exportItems,setExportItems]=useState<BatchExportItem[]>([]),[exportOpen,setExportOpen]=useState(false)
+  const [exportFilter,setExportFilter]=useState<PreviewFilter>()
+  const [preview,setPreview]=useState<PreviewChat|null>(null),[previewOpen,setPreviewOpen]=useState(false)
+  const [previewTriggerShape,recordPreviewTriggerShape]=useDialogTriggerShape()
+  const [exportTriggerShape,recordExportTriggerShape]=useDialogTriggerShape()
+  const [connectOpen,setConnectOpen]=useState(false),[detected,setDetected]=useState<any>(null),[account,setAccount]=useState(''),[connectError,setConnectError]=useState('')
+  const [connectTriggerShape,recordConnectTriggerShape]=useDialogTriggerShape()
+  const [recoveryTriggerShape,recordRecoveryTriggerShape]=useDialogTriggerShape()
+  const [connecting,setConnecting]=useState(false)
+  const [changingAppearance,setChangingAppearance]=useState(false),appearanceBusy=useRef(false)
+  const connectJob=useRef(''),autoConnect=useRef(false),quietConnect=useRef(false),refreshing=useRef(false),stateRef=useRef<any>(null)
+  const notifiedTasks=useRef(new Set<string>())
+  const libraryEpoch=useRef(0),loadSequence=useRef(0),changingLibrary=useRef(false)
+  const pendingSort=useRef<any>(null),sortSequence=useRef(0),sortQueue=useRef<Promise<any>>(Promise.resolve())
+  const clearSessionView=useCallback(()=>{
+    loadSequence.current++
+    setSessions([]);setLoading(false);setSelected(new Set());setBatch(false);setTaskStats(undefined)
+    setPreview(null);setPreviewOpen(false);setExportItems([]);setExportFilter(undefined);setExportOpen(false)
+    setImageRecoveryHelpOpen(false)
+  },[])
+  const update=useCallback((data:any,appearanceOnly=false)=>{
+    const current=stateRef.current
+    // Only explicit appearance actions change an initialized theme. A delayed
+    // poll must not undo it, nor may a settings reply restore older task data.
+    if(current)data=appearanceOnly
+      ? {...current,theme:data.theme,accent:data.accent,appearance:data.appearance}
+      : {...data,theme:current.theme,accent:current.accent,appearance:current.appearance}
+    if(pendingSort.current)data={...data,session_sort:pendingSort.current}
+    const changed=JSON.stringify(current)!==JSON.stringify(data)
+    if(changed)setState(data)
+    stateRef.current=data
+    if(!current||appearanceOnly){
+      const root=document.documentElement
+      root.classList.toggle('dark',data.theme==='dark')
+      for(const [key,value] of Object.entries(data.appearance||{}))root.style.setProperty('--'+key,String(value))
+    }
+    if(!changed)return
+    if(current){
+      if(current.session_scope!==data.session_scope && !changingLibrary.current)clearSessionView()
+      const taskIds=new Set(data.tasks.map((task:any)=>task.id))
+      for(const task of current.tasks){
+        if(task.kind==='export'&&task.status==='completed'&&!taskIds.has(task.id))toast.dismiss(exportToastId(task.id))
+      }
+    }
+    for(const task of data.tasks){
+      if(!['completed','failed'].includes(task.status)||notifiedTasks.current.has(task.id))continue
+      notifiedTasks.current.add(task.id)
+      if(!current)continue
+      if(task.kind==='export'&&task.status==='completed')notifyExportComplete(task)
+      if(task.kind!=='refresh_assets'&&task.kind!=='recover_images')continue
+      if(task.status==='failed')report(new Error(task.detail))
+      else if(task.kind==='recover_images'){
+        toast.success('图片读取已恢复',{description:task.detail})
+        window.dispatchEvent(new Event('moect-media-recovered'))
+      }else{
+        toast.success(task.category==='favorites'?'收藏快照已更新':task.category==='stickers'?'所选表情资源已处理':'表情包和朋友圈快照已更新')
+      }
+    }
+  },[clearSessionView])
+  const saveSessionSort=useCallback((preference:any)=>{
+    const sequence=++sortSequence.current;pendingSort.current=preference
+    update({...stateRef.current,session_sort:preference})
+    sortQueue.current=sortQueue.current.catch(()=>{}).then(()=>call('settings',{session_sort:preference})).then(data=>{
+      if(sequence===sortSequence.current){pendingSort.current=null;update({...stateRef.current,session_sort:data.session_sort})}
+    }).catch(error=>{if(sequence===sortSequence.current){pendingSort.current=null;report(error)}})
+  },[update])
+  const load=useCallback(async()=>{
+    const epoch=libraryEpoch.current,sequence=++loadSequence.current
+    const current=()=>epoch===libraryEpoch.current&&sequence===loadSequence.current
+    setLoading(true)
+    try{
+      const rows=await call('sessions')
+      if(!current())return
+      setSessions(rows)
+      setSelected(previous=>{
+        if(!previous.size)return previous
+        const available=new Set<string>()
+        for(const row of rows){
+          const key=(row.is_group?'group_':'friend_')+row.username
+          if(previous.has(key))available.add(key)
+        }
+        return available.size===previous.size?previous:available
+      })
+    }finally{if(current())setLoading(false)}
+  },[])
+  const refresh=useCallback(async()=>{
+    if(refreshing.current||changingLibrary.current)return
+    refreshing.current=true;const epoch=libraryEpoch.current
+    try{
+      const old=stateRef.current,data=await call('state')
+      if(epoch!==libraryEpoch.current)return
+      const updatedDuringPoll=old!==stateRef.current
+      if(updatedDuringPoll && data.session_scope===stateRef.current?.session_scope &&
+        old?.hidden_session_count!==stateRef.current.hidden_session_count){
+        const {hidden_session_count,hide_help_seen,last_export_available}=stateRef.current
+        Object.assign(data,{hidden_session_count,hide_help_seen,last_export_available})
+      }
+      update(data)
+      if(old&&data.library&&!data.storage_busy&&!connectJob.current&&
+        (old.storage_dir!==data.storage_dir||old.storage_busy||old.session_scope!==data.session_scope)){
+        await load()
+        if(epoch!==libraryEpoch.current)return
+      }
+      if(connectJob.current){
+        const t=data.tasks.find((t:any)=>t.id===connectJob.current)
+        if(t?.status==='completed'){
+          const automatic=autoConnect.current,quiet=quietConnect.current;connectJob.current='';autoConnect.current=false;quietConnect.current=false
+          await load();if(epoch!==libraryEpoch.current)return
+          if(!automatic)setTab('sessions')
+          if(!quiet)toast.success(automatic?'微信聊天记录已自动更新':'微信归档已就绪')
+        }else if(t&&['failed','cancelled'].includes(t.status)){
+          const automatic=autoConnect.current;connectJob.current='';autoConnect.current=false;quietConnect.current=false
+          if(t.status==='failed')automatic?toast.warning('自动连接未完成',{description:t.detail}):report(new Error(t.detail))
+        }
+      }
+    }catch(error){if(epoch===libraryEpoch.current)report(error)}finally{refreshing.current=false}
+  },[load,update])
+  useEffect(()=>{
+    let stopped=false
+    ready.then(async()=>{
+      try{
+        // Read before mounting the tutorial: displaying it persists "seen".
+        // Finishing it must not start a deferred reconnect in this first run.
+        const [data,tutorial]=await Promise.all([call('state'),call('tutorial_status',{kind:'app'}).catch(()=>({seen:false}))])
+        if(stopped)return;update(data)
+        if(data.library)try{await load()}catch(error){report(error)}
+        if(stopped)return
+        window.__ready=true
+        if(tutorial.seen!==true)return
+        const epoch=libraryEpoch.current,result=await call('startup_reconnect')
+        if(stopped||epoch!==libraryEpoch.current)return
+        if(result.job){connectJob.current=result.job;autoConnect.current=true;quietConnect.current=false;toast.info('正在自动重新连接并整理微信');void refresh()}
+        else if(result.notice)toast.warning('微信尚未连接',{description:result.notice})
+      }catch(error){if(!stopped)report(error)}
+    })
+    return()=>{stopped=true}
+  },[load,update,refresh])
+  const showProgress=(tab==='tasks'||tab==='overview')&&state?.tasks.some((t:any)=>t.kind==='export'&&active(t.status))
+  useEffect(()=>{
+    const timer=window.setInterval(()=>{if(window.__ready)void refresh()},showProgress?TASK_PROGRESS_MS:1200)
+    return()=>window.clearInterval(timer)
+  },[refresh,showProgress])
+  const statsScope=state?.session_scope
+  const statsJobs=tab==='sessions'&&['frequentExport','exportedCount'].includes(state?.session_sort?.field)
+    ? state.tasks.filter((t:any)=>t.kind==='export'&&t.status==='completed').map((t:any)=>t.id).join(',') : ''
+  useEffect(()=>{
+    let current=true
+    if(!statsScope||!statsJobs){setTaskStats(undefined);return}
+    call('session_stats',{scope:statsScope})
+      .then(stats=>{if(current)setTaskStats(stats)}).catch(error=>{if(current)report(error)})
+    return()=>{current=false}
+  },[statsScope,statsJobs,sessions])
+  const groups=useMemo<Group[]>(()=>sessions.filter(s=>s.is_group).map(s=>({groupCode:s.username,groupName:s.display,memberCount:s.member_count||0,maxMember:0,remark:s.summary,avatarUrl:s.avatar_url||''})),[sessions])
+  const friends=useMemo<Friend[]>(()=>sessions.filter(s=>!s.is_group).map(s=>({uid:s.username,uin:0,nick:s.display,remark:s.display,avatarUrl:s.avatar_url||'',sessionCategory:s.category||'friend',chatType:1})),[sessions])
+  const recent=useMemo(()=>Object.fromEntries(sessions.flatMap(s=>{
+    if(!s.last_time)return []
+    const date=new Date(Number(s.last_time)*1000)
+    return Number.isFinite(date.getTime())?[[s.username,date.toISOString()]]:[]
+  })),[sessions])
+  const chooseItems=(ids:string[],filter?:PreviewFilter,event?:MouseEvent<HTMLElement>)=>{
+    const wanted=new Set(ids)
+    recordExportTriggerShape(event)
+    setExportFilter(filter)
+    setExportItems(sessions.filter(s=>wanted.has(s.username)).map(s=>({id:s.username,name:s.display,type:s.is_group?'group':'friend',avatarUrl:s.avatar_url||''})))
+    setExportOpen(true)
+  }
+  const batchIds=()=>[...selected].map(id=>id.replace(/^(group|friend)_/,''))
+  const getBatch=(event:MouseEvent<HTMLButtonElement>)=>chooseItems(batchIds(),undefined,event)
+  const showPreview=(id:string,event?:SyntheticEvent<HTMLElement>)=>{
+    const session=sessions.find(s=>s.username===id)
+    if(!session)return
+    recordPreviewTriggerShape(event)
+    setPreview({type:session.is_group?'group':'friend',id,name:session.display,scope:state.session_scope})
+    setPreviewOpen(true)
+  }
+  const restoreSequence=useRef(0)
+  const cancelRestore=useCallback(()=>{restoreSequence.current++},[])
+  useEffect(cancelRestore,[cancelRestore,tab,batch,selected,previewOpen,exportOpen])
+  const restoreLastExport=async()=>{
+    const request=++restoreSequence.current, sequence=loadSequence.current
+    const current=()=>request===restoreSequence.current && sequence===loadSequence.current &&
+      state.hidden_session_count===stateRef.current.hidden_session_count
+    try {
+      const previous = new Set<string>(await call('last_export_sessions'))
+      if (!current()) return false
+      const available = sessions.filter(session => previous.has(session.username))
+      if (!available.length) {
+        toast.info('当前归档中没有上一次导出的会话')
+        return false
+      }
+      setBatch(true)
+      setSelected(new Set(available.map(session => (session.is_group ? 'group_' : 'friend_') + session.username)))
+      if (available.length < previous.size) {
+        toast.info('已勾选仍可用的会话', {description: `${previous.size - available.length} 个会话已不在当前列表中`})
+      }
+      return true
+    } catch (error) {
+      if (current()) report(error)
+      return false
+    }
+  }
+  const openConnect=async(event?:MouseEvent<HTMLElement>)=>{const epoch=libraryEpoch.current;if(!connectOpen)recordConnectTriggerShape(event);setConnectOpen(true);setDetected(null);setConnectError('');try{const data=await call('detect');if(epoch!==libraryEpoch.current)return;setDetected(data);setAccount(data.accounts.find((a:any)=>a.connected)?.id||data.accounts[0]?.id||'')}catch(e){if(epoch===libraryEpoch.current)setConnectError((e as Error).message)}}
+  const resetSessionView=()=>{
+    // A cancelled file picker leaves the current account and its pending reads intact.
+    libraryEpoch.current++
+    connectJob.current='';autoConnect.current=false;quietConnect.current=false
+    clearSessionView()
+  }
+  const importArchive=async()=>{if(changingLibrary.current)return;changingLibrary.current=true;try{const data=await call('choose_archive');if(!data.cancelled){resetSessionView();update(data);await load();setTab('sessions')}}catch(e){report(e)}finally{changingLibrary.current=false}}
+  const demo=async()=>{if(changingLibrary.current)return;changingLibrary.current=true;const returning=!!stateRef.current?.library?.demo;if(!returning)demoReturnTab.current=tab;try{const data=await call(returning?'return_from_demo':'demo');resetSessionView();update(data);if(data.library)await load();setTab(returning?demoReturnTab.current:'sessions')}catch(e){report(e)}finally{changingLibrary.current=false}}
+  const startConnect=async()=>{const epoch=libraryEpoch.current;setConnecting(true);try{const result=await call('connect',{accountId:account});if(epoch!==libraryEpoch.current)return;connectJob.current=result.job;autoConnect.current=false;quietConnect.current=false;setConnectOpen(false);setTab('tasks');void refresh()}catch(e){if(epoch===libraryEpoch.current)setConnectError((e as Error).message)}finally{setConnecting(false)}}
+  const reconnect=async(quiet=false)=>{
+    const epoch=libraryEpoch.current;setConnecting(true)
+    try{
+      const result=await call('reconnect')
+      if(epoch!==libraryEpoch.current)return
+      if(result.job){
+        connectJob.current=result.job;autoConnect.current=false;quietConnect.current=quiet
+        if(!quiet)toast.info('正在重新连接并整理微信')
+        void refresh();return true
+      }
+      await load();return false
+    }catch(e){if(epoch===libraryEpoch.current)report(e);return false}finally{setConnecting(false)}
+  }
+  const startImageRecovery=async(skipHelp=false)=>{
+    setStartingImageRecovery(true)
+    try{
+      if(skipHelp&&!stateRef.current?.image_recovery_skip_help)update(await call('settings',{image_recovery_skip_help:true}))
+      await call('recover_images')
+      setImageRecoveryHelpOpen(false)
+      toast.info('正在恢复图片读取，可在任务页取消')
+      void refresh()
+    }catch(error){report(error)}finally{setStartingImageRecovery(false)}
+  }
+  const requestImageRecovery=(event?:MouseEvent<HTMLElement>)=>{
+    if(stateRef.current?.image_recovery_skip_help)void startImageRecovery()
+    else {recordRecoveryTriggerShape(event);setImageRecoveryHelpOpen(true)}
+  }
+  const logout=async()=>{changingLibrary.current=true;try{const data=await call('logout');resetSessionView();update(data);setDetected(null);setAccount('');setConnectError('');setConnectOpen(false);setTab('overview');toast.success('已退出登录',{description:'任务记录和已导出的文件已保留。'})}catch(e){report(e)}finally{changingLibrary.current=false}}
+  const toggle=(type:string,id:string)=>setSelected(prev=>{const result=new Set(prev),key=`${type}_${id}`;result.has(key)?result.delete(key):result.add(key);return result})
+  const selectMany=(ids:Set<string>,mode:'add'|'remove')=>setSelected(prev=>{const result=new Set(prev);ids.forEach(id=>mode==='add'?result.add(id):result.delete(id));return result})
+  const exportChats=async(config:BatchExportConfig)=>{
+    try{
+      await call('export',{
+        scope:state.session_scope,sessions:exportItems.map(i=>i.id),format:config.format.toLowerCase(),timeRange:config.timeRange,
+        start:config.customStartDate||'',end:config.customEndDate||'',query:config.keywords,
+        includeSystemMessages:config.includeSystemMessages,quickExport:config.quickExport,
+        includeAvatars:config.includeAvatars,allowRemoteMedia:config.allowRemoteMedia,
+        skipDownloadResourceTypes:config.skipDownloadResourceTypes||[],archiveZip:config.archiveZip,
+        archiveEncrypt:config.archiveEncrypt,archivePassword:config.archivePassword,
+      })
+      setExportOpen(false);setTab('tasks');await refresh()
+    }catch(e){report(e);throw e}
+  }
+  const theme=async(event:MouseEvent<HTMLButtonElement>)=>{
+    if(appearanceBusy.current)return
+    appearanceBusy.current=true;setChangingAppearance(true)
+    const source=event.currentTarget
+    try{
+      const data=await call('settings',{theme:stateRef.current.theme==='dark'?'light':'dark'})
+      await revealTheme(source,()=>update(data,true))
+    }catch(e){report(e)}finally{appearanceBusy.current=false;setChangingAppearance(false)}
+  }
+  const accent=async(id:string)=>{
+    if(appearanceBusy.current)return
+    appearanceBusy.current=true;setChangingAppearance(true)
+    try{update(await call('settings',{accent:id}),true)}catch(e){report(e)}finally{appearanceBusy.current=false;setChangingAppearance(false)}
+  }
+  const nativeAction=async(action:string,payload:any={})=>{try{const data=await call(action,payload);if((action==='choose_output'||action==='delete_task')&&!data.cancelled)update(data);if(action==='choose_diagnostics'&&!data.cancelled)toast.success('诊断信息已导出')}catch(e){report(e)}}
+  const connectBusy=connecting||state?.tasks.some((t:any)=>t.kind==='connect'&&active(t.status))
+  const {dialog:hiddenDialog,hide,showList,saving:visibilitySaving}=useHiddenSessions(state,loading||connectBusy||state?.storage_busy,(next,ids)=>{
+    if(next.session_scope!==stateRef.current?.session_scope)return
+    const {hidden_session_count,hide_help_seen,last_export_available}=next
+    update({...stateRef.current,hidden_session_count,hide_help_seen,last_export_available})
+    if(ids){
+      const hidden=new Set(ids)
+      setSessions(rows=>rows.filter(row=>!hidden.has(row.username)))
+      setSelected(new Set());setBatch(false)
+      toast.success('已隐藏 '+ids.length+' 个会话',{id:'session-visibility'})
+    }else{
+      toast.success('已恢复所选会话',{id:'session-visibility'})
+      void load().catch(report)
+    }
+  })
+  const {openIncremental,dialog:incrementalDialog}=useIncrementalExport(!!state?.library&&!state.library.demo,()=>{setTab('tasks');void refresh()})
+  // Test hooks exercise this same page and bridge, using only fictional records.
+  window.__wce={setTab,demo,chooseItems,closePreview:()=>setPreviewOpen(false),showPreview,sessions,state}
+  if(!state)return <div className="h-screen grid place-items-center bg-background"><Loader size={24}/></div>
+  const tutorialOpen=onboarding.open||assetOverlayOpen||mcpTutorialOpen
+  const tasks=state.tasks,exports=tasks.filter((t:any)=>t.kind==='export'),stats={total:exports.length,running:exports.filter((t:any)=>active(t.status)).length,completed:exports.filter((t:any)=>t.status==='completed').length}
+  const overviewStats=state.library?stats:{total:0,running:0,completed:0}
+  const nav=[{id:'overview',label:'概览',icon:Activity},{id:'sessions',label:'会话',icon:MessageCircle},{id:'customers',label:'客户',icon:Users},{id:'suppliers',label:'供应商',icon:Truck},{id:'ledger',label:'总账单',icon:ReceiptText},{id:'final_ledger',label:'最终结算账单',icon:Calculator},{id:'detail',label:'账明细',icon:ListOrdered},{id:'final_detail',label:'结算明细',icon:ClipboardCheck},{id:'reconcile_ledger',label:'转发核对',icon:Scale},{id:'mismatch',label:'对不上的账',icon:GitCompareArrows},{id:'correction',label:'纠正',icon:Wrench},{id:'products',label:'产品设置',icon:Package},{id:'tasks',label:'任务',icon:Zap},{id:'ai_chat',label:'AI 聊天',icon:Bot},{id:'api_history',label:'API历史',icon:History}]
+  const bottom=[{id:'settings',label:'设置',icon:Settings},{id:'about',label:'关于',icon:HelpCircle}]
+  const navButton=(item:any)=>{const Icon=item.icon;return <motion.button key={item.id} id={`nav-${item.id}`} onClick={()=>setTab(item.id)} className={`w-full flex items-center gap-2.5 px-2 py-[6px] text-[14px] font-medium rounded-lg transition-colors ${tab===item.id?'text-primary bg-primary/10':'text-muted-foreground hover:text-foreground hover:bg-black/[0.04] dark:hover:bg-white/[0.04]'}`}><Icon className="w-[18px] h-[18px] flex-shrink-0"/><span className="truncate">{item.label}</span>{item.id==='tasks'&&stats.running>0&&<Loader size={12} className="ml-auto text-blue-600"/>}</motion.button>}
+  const deleteTask=(t:any)=>toast.info('删除这条任务记录？',{description:t.title+' · 导出的文件仍会保留',duration:Infinity,action:{label:'删除记录',onClick:()=>nativeAction('delete_task',{id:t.id})}})
+  const taskRow=(t:any,compact=false)=><TaskRow key={t.id} task={t} compact={compact} onAction={(action,id)=>nativeAction(action,{id})} onDelete={deleteTask} onIncremental={openIncremental}/>
+  return <TooltipProvider><div className="flex h-screen w-full bg-background font-sans overflow-hidden"><AnimatePresence initial={false}>{sidebar&&<motion.div initial={{width:0,opacity:0}} animate={{width:208,opacity:1}} exit={{width:0,opacity:0}} className="h-full flex flex-col flex-shrink-0 overflow-hidden select-none relative"><div className="w-[208px] h-full flex flex-col"><button onClick={openConnect} className="flex items-center px-4 h-14 flex-shrink-0 text-left"><div className="flex items-center gap-2.5 min-w-0"><Avatar className="w-7 h-7 flex-shrink-0 rounded-full">{state.library?.profile?.avatar_url&&<AvatarImage src={state.library.profile.avatar_url}/>}<AvatarFallback className="text-[11px] rounded-full">{state.library?.profile?.name?.[0]||<img src="./icon.svg" className="w-full h-full" alt="Moect"/>}</AvatarFallback></Avatar><span className="text-[14px] font-semibold text-foreground truncate">{state.library?.name||'Moect'}</span></div></button><div className="flex-1 overflow-y-auto px-2 py-1"><div className="space-y-0.5">{nav.map(navButton)}</div><div className="mt-4 mb-1 px-2"><span className="text-[12px] font-medium text-muted-foreground/60 uppercase tracking-wider">系统</span></div><div className="space-y-0.5">{bottom.map(navButton)}</div></div><div className="sidebar-footer flex-shrink-0 pb-2 space-y-1"><div className="sidebar-links" role="group" aria-label="项目链接"><button type="button" onClick={()=>nativeAction('source',{name:'project'})} title="打开 GitHub 仓库"><span>GitHub</span></button><button type="button" onClick={()=>nativeAction('source',{name:'website'})} title="打开 Moect 官网"><span>Moect</span></button></div><div className="sidebar-actions" role="group" aria-label="更新、公告与外观"><div id="sidebar-online"/><button onClick={theme} disabled={changingAppearance} aria-busy={changingAppearance} title="切换亮暗" className="sidebar-theme-shortcut inline-flex h-9 w-9 items-center justify-center rounded-full bg-transparent hover:bg-accent transition-colors"><ThemeToggleIcon dark={state.theme==='dark'}/></button></div></div></div></motion.div>}</AnimatePresence><div className="flex-1 flex flex-col overflow-hidden sm:m-2 sm:rounded-xl sm:border sm:border-black/[0.05] sm:shadow-[0_2px_8px_rgba(0,0,0,0.015)] bg-card dark:border-white/[0.06]"><div className="flex flex-shrink-0 items-center justify-between border-b border-black/[0.06] dark:border-white/[0.06] px-4 h-12"><div className="flex items-center gap-2 text-[14px]"><button onClick={()=>setSidebar(!sidebar)} aria-label="切换侧栏" className="p-1 -ml-1 rounded-full text-muted-foreground/60 hover:text-muted-foreground hover:bg-black/[0.04] dark:hover:bg-white/[0.04] transition-colors">{sidebar?<PanelLeftClose className="w-4 h-4"/>:<PanelLeftOpen className="w-4 h-4"/>}</button><span className="font-medium text-muted-foreground">Moect</span><span className="text-muted-foreground/30">/</span><span className="font-semibold text-foreground">{titles[tab]}</span></div><WindowDragRegion/><div className="flex items-center gap-2">{state.library?.demo&&<Badge variant="secondary" className="text-xs rounded-full">演示数据</Badge>}{tab==='sessions'&&<><Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2.5" disabled={!state.library?.live||startingImageRecovery||tasks.some((t:any)=>['connect','refresh_assets','recover_images'].includes(t.kind)&&active(t.status))} onClick={requestImageRecovery}>恢复图片读取</Button><Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2" onClick={()=>void reconnect()} title="重新连接并整理微信" disabled={connecting||tasks.some((t:any)=>['connect','refresh_assets','recover_images'].includes(t.kind)&&active(t.status))||loading||!state.library}>{loading?<Loader size={16}/>:<RefreshCw className="w-4 h-4"/>}</Button><Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2.5" onClick={()=>{setBatch(!batch);setSelected(new Set())}}>批量选择</Button></>}{tab==='tasks'&&<Button size="sm" className="h-8 text-[13px] rounded-full px-2.5" onClick={()=>setTab('sessions')}>新建任务</Button>}<Button size="sm" variant="ghost" className="h-8 text-[13px] rounded-full px-2.5" onClick={openConnect}>连接微信</Button><WindowControls/></div></div><div className={tab==='overview'?'flex-1 overflow-auto overview-scroll':'flex-1 overflow-auto'}>
+  {tab==='overview'&&<div className="p-6 space-y-6"><div className="flex items-center gap-4"><Avatar className="w-12 h-12 rounded-full">{state.library?.profile?.avatar_url&&<AvatarImage src={state.library.profile.avatar_url}/>}<AvatarFallback className="rounded-full text-sm">{state.library?.profile?.name?.[0]||<img src="./icon.svg" className="w-full h-full" alt="Moect"/>}</AvatarFallback></Avatar><div><h2 className="text-lg font-semibold text-foreground">{state.library?.name||'Moect'}</h2><div className="flex items-center gap-2 mt-0.5 text-sm text-muted-foreground"><span>{state.library?(state.library.demo?'演示归档 · 虚构数据':`微信 ${state.library.profile?.alias||state.library.profile?.wxid||'本地归档'}`):'本地模式 · 尚未连接微信'}</span></div></div></div><div className="grid grid-cols-3 gap-4"><div className="rounded-xl p-4"><div className="text-sm text-muted-foreground">导出任务</div><div className="text-2xl font-semibold tracking-tight mt-1">{overviewStats.total}</div><div className="text-xs text-muted-foreground/60 mt-1">进行中 {overviewStats.running} · 完成 {overviewStats.completed}</div></div><div className="rounded-xl p-4"><div className="text-sm text-muted-foreground">群组</div><div className="text-2xl font-semibold tracking-tight mt-1">{groups.length}</div></div><div className="rounded-xl p-4"><div className="text-sm text-muted-foreground">好友</div><div className="text-2xl font-semibold tracking-tight mt-1">{friends.filter(friend=>!friend.sessionCategory||friend.sessionCategory==='friend').length}</div></div></div><div className="flex items-center gap-3"><Button onClick={event=>state.library?setTab('sessions'):openConnect(event)} className="rounded-full">{state.library?'新建任务':'连接微信'}</Button><Button variant="outline" onClick={()=>setTab('sessions')} className="rounded-full">浏览会话</Button><Button variant="outline" onClick={()=>setTab('tasks')} className="rounded-full">查看任务</Button></div>{!state.library&&<div className="rounded-xl bg-card p-6 space-y-4"><div className="space-y-1.5"><h3 className="text-[15px] font-semibold">连接微信，开始导出</h3><p className="text-[13px] text-muted-foreground/80 leading-relaxed">保持电脑微信登录，然后点击“连接微信”。也可以打开已有的解密备份，或体验演示数据。</p></div><Button variant="outline" className="rounded-full" onClick={demo}>体验演示</Button></div>}{state.library&&exports.length>0&&<div><div className="flex items-center justify-between mb-3"><h3 className="text-sm font-medium">最近任务</h3><button onClick={()=>setTab('tasks')} className="text-sm text-muted-foreground hover:text-foreground">查看全部</button></div><div className="rounded-xl divide-y divide-black/[0.04] dark:divide-white/[0.04] overflow-hidden">{exports.slice(0,5).map((t:any)=>taskRow(t,true))}</div></div>}</div>}
+  {tab==='sessions'&&<div inert={visibilitySaving} className="px-4 pt-2 pb-5 space-y-2">{state.library?<SessionList key={state.session_scope} sortPreference={state.session_sort} onSortPreferenceChange={saveSessionSort} groups={groups} friends={friends} batchMode={batch} selectedItems={selected} recentActivityMap={recent} taskStatsMap={taskStats} onToggleBatchMode={()=>setBatch(!batch)} onToggleItem={toggle} onSelectMany={selectMany} onSelectAll={ids=>selectMany(ids||new Set(sessions.map(s=>(s.is_group?'group_':'friend_')+s.username)),'add')} onClearSelection={()=>setSelected(new Set())} onHideSelected={hide ? event=>hide(event,batchIds()) : undefined} hasHiddenSessions={state.hidden_session_count>0} onOpenBatchExportDialog={getBatch} canRestoreLastExport={!loading && !connectBusy && state.last_export_available && sessions.length>0} onRestoreLastExport={restoreLastExport} onCancelRestore={cancelRestore} onExportChat={(id,event)=>chooseItems([id],undefined,event)} onPreviewChat={showPreview}/>:<div className="rounded-xl bg-card p-6 space-y-4"><h3 className="text-[15px] font-semibold">尚未连接微信归档</h3><p className="text-[13px] text-muted-foreground/80 leading-relaxed">连接已登录的微信，或打开已有的解密备份。</p><div className="flex gap-2"><Button onClick={openConnect} className="rounded-full">连接微信</Button><Button onClick={importArchive} variant="outline" className="rounded-full">打开备份</Button><Button onClick={demo} variant="ghost" className="rounded-full">演示模式</Button></div></div>}</div>}
+  {tab==='customers'&&<ContactsPage key={'customer-'+state.session_scope} role="customer" sessions={sessions} library={state.library} onConnect={()=>void openConnect()}/>}
+  {tab==='suppliers'&&<ContactsPage key={'supplier-'+state.session_scope} role="supplier" sessions={sessions} library={state.library} onConnect={()=>void openConnect()}/>}
+  {tab==='ledger'&&<LedgerPage key={'ledger-'+state.session_scope} mode='plain'/>}{tab==='final_ledger'&&<LedgerPage key={'final-'+state.session_scope} mode='final'/>}{tab==='detail'&&<DetailPage key={'detail-'+state.session_scope} mode='plain'/>}{tab==='final_detail'&&<DetailPage key={'final-detail-'+state.session_scope} mode='final'/>}{tab==='reconcile_ledger'&&<ReconcilePage key={'reconcile-'+state.session_scope}/>}
+  {tab==='mismatch'&&<MismatchPage key={'mismatch-'+state.session_scope}/>}
+  {tab==='correction'&&<CorrectionPage key={'correction-'+state.session_scope}/>}
+  {tab==='ai_chat'&&<AiChatPage key={'ai-chat-'+state.session_scope}/>}
+  {tab==='api_history'&&<ApiHistoryPage key={'api-history-'+state.session_scope}/>}
+  {tab==='products'&&<ProductsPage key={'products-'+state.session_scope}/>}
+  {tab==='tasks'&&<TasksPage tasks={tasks} onAction={(action,id)=>void nativeAction(action,{id})} onDelete={deleteTask} onChanged={update} onIncremental={openIncremental}/>}
+  {tab==='settings'&&<SettingsPage state={state} changingAppearance={changingAppearance} onTheme={theme} onAccent={accent} onAction={action=>void nativeAction(action)} onConnect={openConnect} onImport={importArchive} onShowHidden={showList} onDemo={demo} onTutorial={onboarding.show} mcpTutorialOpen={mcpTutorialOpen} onMcpTutorialChange={setMcpTutorialOpen} onStorageChanged={async()=>{const next=await call('state');update(next);if(!next.library)resetSessionView();else if(!next.storage_busy)await load()}} onError={report}/> }
+  {tab==='about'&&<AboutPage version={state.version} onSource={name=>void nativeAction('source',{name})}/> }
+  </div></div></div>
+  {incrementalDialog}
+  {hiddenDialog}
+  <MessagePreviewModal open={previewOpen} onClose={()=>setPreviewOpen(false)} chat={preview} triggerShape={previewTriggerShape} onRefresh={()=>reconnect(true)} refreshing={connectBusy} revision={state.library?.data_revision} onExport={(filter,event)=>{if(preview)chooseItems([preview.id],filter,event)}}/>
+  <BatchExportDialog open={exportOpen} onOpenChange={setExportOpen} items={exportItems} outputDir={state.export_dir} onChooseOutput={()=>nativeAction('choose_output')} initialFilter={exportFilter} triggerShape={exportTriggerShape} onExport={exportChats}/>
+  <Dialog open={connectOpen} onOpenChange={setConnectOpen}><DialogContent frosted triggerShape={connectTriggerShape} className="flex max-h-[calc(100vh-2rem)] w-[calc(100%_-_2rem)] flex-col gap-4 p-5 sm:p-8">
+    <div className="shrink-0">
+      <DialogTitle className="text-lg font-semibold">连接微信</DialogTitle>
+      <DialogDescription className="mt-2 text-[13px] leading-relaxed">保持电脑微信已登录，软件会自动获取读取凭据、整理快照并载入会话。</DialogDescription>
+    </div>
+    {!detected&&!connectError?<div className="flex justify-center py-8"><Loader size={20}/></div>:<>
+      {detected?.running&&<p className="shrink-0 text-[13px] text-muted-foreground">已检测到运行中的微信，请确认已登录</p>}
+      {!!detected?.accounts.length&&<div role="group" aria-label="微信账号" className="min-h-0 space-y-3 overflow-y-auto overscroll-contain [scrollbar-gutter:stable]">
+        {detected.accounts.map((a:any)=><div key={a.id} className="flex items-center gap-2 p-3 rounded-xl bg-black/[0.03] dark:bg-white/[0.04] text-sm">
+          <label className="flex flex-1 min-w-0 items-center gap-3 cursor-pointer"><input type="radio" name="wechat-account" checked={a.id===account} onChange={()=>setAccount(a.id)}/>
+            <Avatar className="w-8 h-8 shrink-0 rounded-full">{a.avatar_url&&<AvatarImage src={a.avatar_url}/>}<AvatarFallback>{a.name?.[0]||'W'}</AvatarFallback></Avatar>
+            <span className="min-w-0"><span className="block font-medium truncate">{a.name}</span><span className="block text-xs text-muted-foreground truncate">微信 {a.wxid}</span></span>
+          </label>
+          {a.connected&&<Button size="sm" variant="ghost" className="shrink-0 rounded-full text-primary" title="断开 Moect 的连接，保留任务和导出文件" onClick={logout}><LogOut className="w-3.5 h-3.5 mr-1.5"/>退出登录</Button>}
+        </div>)}
+      </div>}
+      <button className="shrink-0 self-start text-xs text-muted-foreground hover:text-foreground" onClick={async()=>{const epoch=libraryEpoch.current;try{const a=await call('choose_storage');if(epoch!==libraryEpoch.current)return;if(!a.cancelled){const accounts=a.accounts||[a];const added=new Set(accounts.map((item:any)=>item.id));setDetected({...detected,accounts:[...(detected?.accounts||[]).filter((item:any)=>!added.has(item.id)),...accounts]});setAccount(accounts[0]?.id||'')}}catch(e){setConnectError((e as Error).message)}}}>手动选择数据目录</button>
+    </>}
+    {connectError&&<p className="shrink-0 text-sm text-red-600">{connectError}</p>}
+    <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 mt-2">
+      {state.library&&!detected?.accounts.some((a:any)=>a.connected)&&<Button variant="ghost" className="rounded-full text-primary mr-auto" onClick={logout}><LogOut className="w-4 h-4 mr-1.5"/>退出登录</Button>}
+      <Button variant="ghost" className="rounded-full" onClick={openConnect}>重新检测</Button>
+      <span className="mr-auto text-xs text-muted-foreground">{connectBusy?'正在整理，请等待完成':!detected?.running?'请先打开电脑微信并登录':!account?'请先选择账号或手动选择数据目录':''}</span><Button className="rounded-full" disabled={!account||!detected?.running||connectBusy} onClick={startConnect}>{connectBusy?'正在连接并整理':'连接并整理'}</Button>
+    </div>
+  </DialogContent></Dialog>
+  <AppTutorial open={onboarding.open} onClose={onboarding.close}/><OnlineCenter summary={state.online} sidebar={sidebar} blocked={!onboarding.checked||tutorialOpen||imageRecoveryHelpOpen||connectOpen||previewOpen||exportOpen}/>
+  <ImageRecoveryHelp open={imageRecoveryHelpOpen} busy={startingImageRecovery} triggerShape={recoveryTriggerShape} onOpenChange={setImageRecoveryHelpOpen} onStart={startImageRecovery}/>
+  {onboarding.checked&&!tutorialOpen&&<Toaster position="bottom-right" theme="macos"/>}</TooltipProvider>
+}

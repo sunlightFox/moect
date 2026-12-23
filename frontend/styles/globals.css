@@ -1,0 +1,519 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@import '../../ui/glass.css';
+
+@custom-variant dark (&:is(.dark *));
+
+/* Freeze token transitions so the circular boundary separates two crisp scenes. */
+html[data-theme-reveal] *,
+html[data-theme-reveal] *::before,
+html[data-theme-reveal] *::after {
+  transition: none !important;
+}
+html[data-theme-reveal]::view-transition-group(root),
+html[data-theme-reveal]::view-transition-image-pair(root),
+html[data-theme-reveal]::view-transition-old(root),
+html[data-theme-reveal]::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+html[data-theme-reveal]::view-transition-image-pair(root) { isolation: isolate; }
+html[data-theme-reveal]::view-transition-old(root) { z-index: 1; }
+html[data-theme-reveal]::view-transition-new(root) {
+  z-index: 2;
+  animation: moect-theme-reveal 1080ms linear both;
+}
+/* Match Qt's InOutCubic exactly, with a cubic ease on each half. */
+@keyframes moect-theme-reveal {
+  from {
+    clip-path: circle(0px at var(--theme-reveal-x) var(--theme-reveal-y));
+    animation-timing-function: cubic-bezier(.333333,0,.666667,0);
+  }
+  50% {
+    clip-path: circle(calc(var(--theme-reveal-radius) * .5) at var(--theme-reveal-x) var(--theme-reveal-y));
+    animation-timing-function: cubic-bezier(.333333,1,.666667,1);
+  }
+  to { clip-path: circle(var(--theme-reveal-radius) at var(--theme-reveal-x) var(--theme-reveal-y)); }
+}
+
+[data-window-drag]{app-region:drag;-webkit-app-region:drag;user-select:none}
+
+.moect-centered-dialog,
+.moect-centered-overlay {
+  --dialog-fade-duration: 300ms;
+  --dialog-exit-duration: 350ms;
+  --dialog-fade-easing: cubic-bezier(.32,.12,.3,1);
+  --dialog-exit-easing: cubic-bezier(.32,0,.44,1);
+}
+
+.moect-centered-dialog {
+  --dialog-enter-duration: 480ms;
+  --dialog-spring: cubic-bezier(.24,.92,.36,1.045);
+  --dialog-text-in: ease-in-out;
+  --dialog-text-out: ease-in;
+  --dialog-glass-in: ease-out;
+  --dialog-glass-out: var(--dialog-exit-easing);
+  --dialog-motion: var(--dialog-enter-duration) var(--dialog-spring);
+  /* Take only the trigger's proportions. Both axes expand about the panel centre. */
+  --dialog-origin-clip: inset(calc((100% - clamp(2.5%, var(--dialog-trigger-height, 32px), 85%)) / 2)
+                   calc((100% - clamp(2.5%, var(--dialog-trigger-width, 36px), 85%)) / 2));
+  scale: 1;
+  /* Keep the same compositing layer after scale reaches 1 so text does not snap. */
+  will-change: transform;
+  transition: scale var(--dialog-motion), clip-path var(--dialog-motion);
+}
+
+/* MoPDF's monotone Hermite curves sampled once, played on the browser's timeline. */
+@supports (transition-timing-function: linear(0, 1)) {
+  .moect-centered-dialog,
+  .moect-centered-overlay {
+    --dialog-fade-easing: linear(0, .028, .071, .1328, .209, .305, .41, .5134, .609, .688,
+      .755, .8114, .858, .8957, .926, .9502, .969, .9835, .993, .9979,
+      1);
+    --dialog-exit-easing: linear(0, .008, .034, .0781, .135, .2043, .283, .3659, .451, .5351,
+      .616, .6919, .76, .8177, .867, .9098, .944, .9699, .987, .996,
+      1);
+  }
+  .moect-centered-dialog {
+    --dialog-spring: linear(0, .0202, .062, .1244, .204, .2873, .374, .459, .541, .618,
+      .688, .7503, .8064, .8538, .8953, .929, .956, .979, .997, 1.0103,
+      1.02, 1.0269, 1.0305, 1.0327, 1.0329, 1.032, 1.0307, 1.0291, 1.0264, 1.0236,
+      1.0208, 1.018, 1.0153, 1.0126, 1.01, 1.0074, 1.0049, 1.003, 1.0016, 1.0005,
+      1 80%, 1);
+    --dialog-text-in: linear(0, .0048, .018, .038, .0734, .1697, .2978, .419, .5493, .6796,
+      .78, .8568, .9277, .9798, 1 56%, 1);
+    --dialog-text-out: linear(0, .0089, .0317, .0622, .097, .1477, .2106, .2778, .3485, .427,
+      .5093, .5912, .6843, .792, .894, .9701, 1);
+    --dialog-glass-in: linear(0, .1193, .3182, .494, .6364, .7241, .7998, .8586, .8955, .9186,
+      .9393, .9571, .9716, .9825, .9894, .9926, .9951, .9972, .9987, .9997,
+      1);
+    --dialog-glass-out: linear(0, 0, 0, .001, .0119, .0307, .0606, .1125, .173, .2418,
+      .3209, .3995, .4781, .5559, .627, .6933, .7551, .81, .8602, .9054,
+      .939, .9624, .9808, .994, 1, 1);
+  }
+}
+
+/* The panel is auto-sized. Measure its empty frame in CSS and composite the
+   glass at its final resolution instead of resizing four edges every frame. */
+.moect-dialog-frame {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  margin: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  container-type: size;
+}
+.moect-dialog-surface {
+  /* tan(atan2(a,b)) gives a/b on WebViews without typed length division. */
+  --dialog-seed: clamp(.025, tan(atan2(var(--dialog-trigger-width, 36px), 100cqw)), .85)
+                 clamp(.025, tan(atan2(var(--dialog-trigger-height, 32px), 100cqh)), .85);
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  scale: 1;
+  transition: scale var(--dialog-motion), opacity 120ms var(--dialog-glass-in);
+}
+/* The overlay supplies the blur. The moving panel only paints its tint and outline. */
+.moect-dialog-surface.frosted-dialog {
+  backdrop-filter: none;
+  box-shadow:
+    inset 0 0 0 1px var(--frosted-highlight),
+    inset 0 2px 3px -2px var(--frosted-highlight);
+}
+.moect-workspace-dialog {
+  --workspace-inset: 1rem;
+  inset-inline: var(--workspace-inset);
+}
+.moect-workspace-titlebar {
+  inset-inline: calc(-1 * var(--workspace-inset));
+  background-color: var(--background);
+  background-color: color-mix(in srgb, var(--background) 48%, transparent);
+}
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  .moect-workspace-titlebar { background-color: var(--background); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .moect-chat-preview {
+    /* Retain the layer without locking its raster scale while the first page loads. */
+    transform: translateZ(0);
+    will-change: auto;
+  }
+}
+.moect-workspace-dialog .frosted-dialog { --frosted-density: 70%; }
+.dark .moect-workspace-dialog .frosted-dialog { --frosted-density: 78%; }
+/* The glass already has rounded corners. Keep the moving content clip rectangular
+   so WebView2 does not have to rasterize a second rounded mask for every frame. */
+.moect-dialog-reveal { clip-path: inset(-.5px); }
+/* Opaque cards cast an outer shadow instead of an inset rim. */
+.moect-dialog-reveal:has(> .moect-dialog-frame > .bg-card) { clip-path: inset(-48px); }
+.moect-centered-dialog > :where(:not(.moect-dialog-frame)) {
+  transition: opacity var(--dialog-enter-duration) var(--dialog-text-in), clip-path var(--dialog-motion);
+}
+.moect-centered-overlay {
+  transition: opacity var(--dialog-fade-duration) var(--dialog-fade-easing);
+}
+
+@starting-style {
+  .moect-centered-dialog[data-state="open"] { scale: .91; }
+  .moect-centered-overlay[data-state="open"],
+  .moect-centered-dialog[data-state="open"] > :where(:not(.moect-dialog-frame)) { opacity: 0; }
+  .moect-centered-dialog[data-state="open"] .moect-dialog-surface {
+    scale: var(--dialog-seed);
+    opacity: .78;
+  }
+  .moect-centered-dialog[data-state="open"].moect-dialog-reveal,
+  .moect-centered-dialog[data-state="open"] > .moect-dialog-reveal {
+    clip-path: var(--dialog-origin-clip);
+  }
+}
+
+.moect-centered-overlay[data-state="closed"] {
+  opacity: 0;
+  transition-duration: var(--dialog-exit-duration);
+  transition-timing-function: var(--dialog-exit-easing);
+}
+.moect-centered-dialog[data-state="closed"] {
+  scale: .985;
+  --dialog-motion: var(--dialog-exit-duration) var(--dialog-exit-easing);
+}
+.moect-centered-dialog[data-state="closed"] > :where(:not(.moect-dialog-frame)) {
+  opacity: 0;
+  transition: opacity 142ms var(--dialog-text-out), clip-path var(--dialog-motion);
+}
+.moect-centered-dialog[data-state="closed"] .moect-dialog-surface {
+  scale: var(--dialog-seed);
+  opacity: 0;
+  transition: scale var(--dialog-motion), opacity var(--dialog-exit-duration) var(--dialog-glass-out);
+}
+.moect-centered-dialog[data-state="closed"].moect-dialog-reveal,
+.moect-centered-dialog[data-state="closed"] > .moect-dialog-reveal {
+  clip-path: var(--dialog-origin-clip);
+}
+
+/* Radix keeps these nodes mounted until their exit animation ends. */
+.moect-centered-dialog[data-state="closed"],
+.moect-centered-overlay[data-state="closed"] {
+  animation: moect-dialog-dismiss var(--dialog-exit-duration) step-end both;
+}
+@keyframes moect-dialog-dismiss { to { visibility: hidden; } }
+@media (prefers-reduced-motion: reduce) {
+  .moect-centered-dialog { will-change: auto; }
+  .moect-centered-dialog[data-state],
+  .moect-centered-overlay[data-state],
+  .moect-centered-dialog[data-state] > *,
+  .moect-centered-dialog[data-state] .moect-dialog-surface {
+    animation: none;
+    transition: none;
+  }
+}
+
+:root {
+  --background: #f7f5fb;
+  --foreground: #1d1b20;
+  --card: #fffbff;
+  --card-foreground: #1d1b20;
+  --popover: #fffbff;
+  --popover-foreground: #1d1b20;
+  --primary: #7056c4;
+  --primary-foreground: #ffffff;
+  --secondary: #eee8f7;
+  --secondary-foreground: #4b3a76;
+  --muted: #f0ecf5;
+  --muted-foreground: #625b71;
+  --accent: #eae2f8;
+  --accent-foreground: #4b3aa2;
+  --destructive: oklch(0.577 0 0);
+  --destructive-foreground: oklch(0.577 0 0);
+  --border: #e6deef;
+  --input: #e6deef;
+  --ring: #8b76f5;
+  --chart-1: oklch(0.646 0 0);
+  --chart-2: oklch(0.6 0 0);
+  --chart-3: oklch(0.398 0 0);
+  --chart-4: oklch(0.828 0 0);
+  --chart-5: oklch(0.769 0 0);
+  --radius: 0.625rem;
+  --sidebar: #f1ecf8;
+  --sidebar-foreground: #3c3450;
+  --sidebar-primary: #7056c4;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #e7ddf7;
+  --sidebar-accent-foreground: #4b3aa2;
+  --sidebar-border: #e3dbea;
+  --sidebar-ring: #8b76f5;
+}
+
+.dark {
+  --background: #141218;
+  --foreground: #e9e0ef;
+  --card: #1e1a25;
+  --card-foreground: #e9e0ef;
+  --popover: #282230;
+  --popover-foreground: #e9e0ef;
+  --primary: #cdbbff;
+  --primary-foreground: #382469;
+  --secondary: #352c46;
+  --secondary-foreground: #e4d8f7;
+  --muted: #2b2534;
+  --muted-foreground: #b7adc5;
+  --accent: #3c3052;
+  --accent-foreground: #e5d8ff;
+  --destructive: oklch(0.396 0 0);
+  --destructive-foreground: oklch(0.637 0 0);
+  --border: #3b3247;
+  --input: #3b3247;
+  --ring: #bda6ff;
+  --chart-1: oklch(0.488 0 0);
+  --chart-2: oklch(0.696 0 0);
+  --chart-3: oklch(0.769 0 0);
+  --chart-4: oklch(0.627 0 0);
+  --chart-5: oklch(0.645 0 0);
+  --sidebar: #141218;
+  --sidebar-foreground: #d4c8e4;
+  --sidebar-primary: #cdbbff;
+  --sidebar-primary-foreground: #382469;
+  --sidebar-accent: #392d4c;
+  --sidebar-accent-foreground: #e5d8ff;
+  --sidebar-border: #3b3247;
+  --sidebar-ring: #bda6ff;
+}
+
+@theme inline {
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground;
+  }
+}
+
+/* Inter 延迟加载完成后（InterFontLoader 加 qce-inter class）才把它排进字体栈。 */
+html.qce-inter body {
+  --font-geist-sans: 'Inter Variable', GeistSans, 'GeistSans Fallback', sans-serif;
+}
+
+/* Native and WebKit scrollbars follow the current accent in either theme. */
+:root{--scrollbar-thumb:color-mix(in srgb,var(--primary) 50%,var(--background));--moect-backdrop:rgba(0,0,0,.25)}
+.dark{--moect-backdrop:rgba(0,0,0,.5)}
+*{scrollbar-width:thin;scrollbar-color:var(--scrollbar-thumb) transparent}
+::-webkit-scrollbar{width:7px;height:7px}
+::-webkit-scrollbar-track,::-webkit-scrollbar-corner{background:transparent}
+::-webkit-scrollbar-thumb{background:var(--scrollbar-thumb);border-radius:99px}
+::-webkit-scrollbar-thumb:hover{background:var(--primary)}
+.overview-scroll { scrollbar-width: none; }
+.overview-scroll::-webkit-scrollbar { display: none; }
+
+@keyframes shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+@keyframes dropdown-out {
+  from { opacity: 1; transform: translateY(0) scale(1); }
+  to { opacity: 0; transform: translateY(-6px) scale(0.96); }
+}
+
+.task-resource-popover {
+  --frosted-density: 57%;
+  --frosted-blur: 4px;
+}
+
+.dark .task-resource-popover {
+  --frosted-density: 66%;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .task-size-popover[data-state="open"] {
+    transform-origin: var(--radix-popover-content-transform-origin);
+    animation: var(--dropdown-enter);
+  }
+
+  .task-size-popover[data-side="top"] { --dropdown-enter-offset: 8px; }
+}
+
+.batch-selection-slot {
+  flex: none;
+  width: 0;
+  overflow: hidden;
+  opacity: 0;
+  visibility: hidden;
+  transition: width 180ms ease-out, opacity 180ms ease-out, visibility 180ms;
+}
+
+.batch-selection-slot[data-visible="true"] {
+  width: calc(36px + var(--batch-selection-gap, 0px));
+  opacity: 1;
+  visibility: visible;
+}
+
+.selection-checkbox {
+  display: inline-flex;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: inherit;
+  cursor: pointer;
+}
+
+.selection-checkbox-labeled { width: auto; }
+.selection-checkbox-row {
+  display: flex;
+  width: 100%;
+  height: 52px;
+  gap: 12px;
+  justify-content: flex-start;
+  padding: 0 10px;
+  text-align: left;
+  border-radius: 12px;
+  transition: background-color 140ms;
+}
+.selection-checkbox-row .selection-checkbox-mark { flex: none; }
+.selection-checkbox-row:hover { background: color-mix(in srgb, var(--foreground) 4%, transparent); }
+.selection-checkbox-row[aria-checked="true"] { background: color-mix(in srgb, var(--primary) 9%, transparent); }
+.selection-checkbox:disabled { opacity: 0.43; cursor: default; }
+
+.selection-checkbox-mark {
+  display: grid;
+  width: 20px;
+  height: 20px;
+  place-items: center;
+  border: 1px solid color-mix(in srgb, var(--primary) 32%, var(--border));
+  border-radius: 7px;
+  background: var(--card);
+  color: var(--primary-foreground);
+  transition: background-color 140ms, border-color 140ms, transform 140ms;
+}
+
+.selection-checkbox-mark svg { opacity: 0; transform: scale(0.7); transition: opacity 140ms, transform 140ms; }
+.selection-checkbox:hover:not(:disabled) .selection-checkbox-mark { border-color: var(--primary); }
+.selection-checkbox:active:not(:disabled) .selection-checkbox-mark { transform: scale(0.9); }
+.selection-checkbox:is([aria-checked="true"],[aria-checked="mixed"]) .selection-checkbox-mark { background: var(--primary); border-color: var(--primary); }
+.selection-checkbox:is([aria-checked="true"],[aria-checked="mixed"]) .selection-checkbox-mark svg { opacity: 1; transform: none; }
+.selection-checkbox:focus-visible { outline: none; }
+.selection-checkbox:focus-visible .selection-checkbox-mark { outline: 2px solid var(--ring); outline-offset: 2px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .batch-selection-slot, .selection-checkbox-mark, .selection-checkbox-mark svg { transition: none; }
+}
+
+.export-date-segment moect-date-range::part(trigger),
+.export-date-segment moect-date-range::part(trigger):hover {
+  height: 30px;
+  padding: 0 20px;
+  border: 0;
+  background-color: transparent;
+  box-shadow: none;
+  color: var(--muted-foreground);
+}
+.export-date-segment moect-date-range::part(trigger):hover {
+  color: var(--foreground);
+}
+.export-date-segment moect-date-range[pressed="true"]::part(trigger) {
+  background-color: #fff;
+  color: var(--foreground);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 6%);
+}
+.dark .export-date-segment moect-date-range[pressed="true"]::part(trigger) {
+  background-color: rgb(255 255 255 / 10%);
+}
+.export-date-segment moect-date-range::part(trigger-chevron) {
+  display: none;
+}
+
+.batch-selection-surface {
+  --frosted-density: 54%;
+  --frosted-blur: 6px;
+}
+
+.dark .batch-selection-surface { --frosted-density: 63%; }
+
+.about-page{min-height:100%;display:flex;flex-direction:column}.about-signature{margin-top:auto;flex-shrink:0;padding:24px 24px 20px;text-align:center}.about-signature button{font-size:11px;color:var(--muted-foreground);opacity:.65;transition:opacity .2s,color .2s}.about-signature button:hover{opacity:1;color:var(--primary)}
+
+.page-shell{width:100%;min-width:0;padding:24px;container-type:inline-size}
+.page-heading{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:24px}
+.page-heading h2{font-size:18px;line-height:1.5}
+.page-heading h2,.asset-heading h2{font-weight:500;letter-spacing:.02em}
+.settings-grid,.about-grid{display:grid;grid-template-columns:minmax(0,1fr);gap:20px;align-items:stretch}
+.settings-card{min-width:0;padding:22px 24px;border:1px solid var(--border);border-radius:18px;background:var(--card);box-shadow:0 2px 6px #00000003;container-type:inline-size}
+.settings-card-heading{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:36px;margin-bottom:20px}
+.settings-card-heading h3{display:flex;align-items:center;gap:9px;font-size:14px;font-weight:500;letter-spacing:.01em;white-space:nowrap}
+.settings-card-heading h3>svg{width:17px;height:17px;color:var(--muted-foreground)}
+.settings-card-heading .theme-toggle-icon{width:18px;height:18px}
+.settings-path{min-width:140px;max-width:100%;height:36px;padding:0 14px;border:1px solid var(--border);border-radius:12px;background:var(--muted);font-size:13px;outline:none}
+.accent-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.accent-choice{display:flex;align-items:center;justify-content:center;gap:9px;min-height:48px;padding:10px;border:1px solid var(--border);border-radius:12px;font-size:13px;transition:background .18s,border-color .18s}
+.accent-choice:hover{background:var(--accent)}.accent-choice[aria-pressed=true]{background:color-mix(in srgb,var(--primary) 7%,var(--card));border-color:color-mix(in srgb,var(--primary) 45%,var(--border))}
+.accent-swatch{width:25px;height:25px;flex-shrink:0;border-radius:50%;display:grid;place-items:center;color:white}
+.settings-help{grid-column:1/-1}.storage-summary{grid-template-columns:minmax(0,1fr);overflow-wrap:anywhere}
+.storage-limit{padding:16px 0 4px;border-top:1px solid var(--border)}
+.storage-limit input[type=range]{appearance:none;display:block;width:100%;height:18px;margin:0;background:transparent;cursor:pointer}
+.storage-limit input[type=range]::-webkit-slider-runnable-track{height:8px;border:1px solid var(--border);border-radius:999px;background:var(--muted)}
+.storage-limit input[type=range]::-webkit-slider-thumb{appearance:none;width:16px;height:16px;margin-top:-5px;border:0;border-radius:50%;background:var(--primary)}
+.storage-limit input[type=range]::-moz-range-track{height:6px;border:1px solid var(--border);border-radius:999px;background:var(--muted)}
+.storage-limit input[type=range]::-moz-range-thumb{width:16px;height:16px;border:0;border-radius:50%;background:var(--primary)}
+.storage-limit input[type=range]:focus-visible{outline:2px solid var(--primary);outline-offset:4px;border-radius:8px}
+.storage-limit-labels{display:flex;justify-content:space-between;color:var(--muted-foreground);font-size:11px;gap:4px}
+.about-content{flex:1}
+.about-grid p{font-size:13px;line-height:1.8;color:var(--muted-foreground);overflow-wrap:anywhere}
+.about-links{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr));gap:10px}
+@container (min-width:640px){
+  .about-grid{grid-template-columns:repeat(6,minmax(0,1fr))}
+  .about-grid > section{grid-column:span 3}
+  .about-grid > .about-intro{grid-column:span 4}
+  .about-grid > .about-projects{grid-column:span 2}
+}
+.asset-page{width:100%;min-width:0}.asset-heading{flex-wrap:wrap}.sticker-category-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,235px),1fr));gap:12px}
+.moments-selection .selection-checkbox-labeled { padding-inline-start: 8px; gap: 16px; }
+.moments-preview-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr));gap:16px;align-items:start}
+@container(min-width:800px){.settings-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@container(min-width:560px){.accent-grid{grid-template-columns:repeat(4,minmax(0,1fr))}.storage-summary{grid-template-columns:minmax(90px,.6fr) minmax(0,1.4fr)}}
+@media(max-width:640px){.page-shell{padding:18px 16px}.settings-card{padding:18px 16px;border-radius:16px}.settings-card-heading{gap:8px}.storage-summary{grid-template-columns:1fr}}

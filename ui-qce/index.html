@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' qrc:; style-src 'self' 'unsafe-inline'; img-src 'self' data: http://*.qpic.cn https://*.qpic.cn http://*.qlogo.cn https://*.qlogo.cn https://*.weixin.qq.com; media-src data:; font-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'">
+  <title>Moect</title>
+  <script type="module" crossorigin src="./assets/index-ClRHx-At.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/index-B7qEaayE.css">
+</head>
+<body>
+  <div id="root"></div>
+  <!-- Prime the two small compositor surfaces once. Fully transparent layers are skipped. -->
+  <div id="dialog-warmup" inert aria-hidden="true" class="pointer-events-none motion-reduce:hidden">
+    <span class="frosted-dialog-overlay fixed left-0 top-0 h-24 w-36 opacity-[.003] will-change-[opacity]"></span>
+    <span class="moect-centered-dialog moect-dialog-reveal fixed inset-0 m-auto h-18 w-30 rounded-xl opacity-[.003]" data-state="open">
+      <span class="moect-dialog-frame"><span class="moect-dialog-surface frosted-surface frosted-dialog"></span></span>
+    </span>
+  </div>
+</body>
+</html>

@@ -1,0 +1,14 @@
+PySide6==6.12.0
+psutil==7.2.2
+pycryptodomex==3.24.1
+zstandard==0.25.0
+pyinstaller==6.22.3
+pywebview==6.1
+pythonnet==3.2.1
+imageio-ffmpeg==0.6.0
+Pillow==12.0.0
+pysilk-mod==1.6.4
+pilk==0.2.4
+pyzipper==0.3.6
+XlsxWriter==3.2.9
+mcp==1.30.0
